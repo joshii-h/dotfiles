@@ -1,0 +1,11 @@
+{{- if stat "/etc/v4l2-relayd.d/icamerasrc.conf" -}}
+# Laptop-Webcam (Intel IPU6, ov2740) läuft über Intel-HAL + v4l2-relayd
+# (/dev/video0 "Intel MIPI Camera"). libcamera greift sonst beim ersten
+# wireplumber-Start nach dem Boot parallel auf denselben Sensor zu, danach
+# liefert der Relay keine Bilder mehr (bestätigt 2026-12-03).
+wireplumber.profiles = {
+  main = {
+    monitor.libcamera = disabled
+  }
+}
+{{- end }}
