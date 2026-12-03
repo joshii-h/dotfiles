@@ -112,7 +112,8 @@ environment {
 // wie unter KDE; reine KDE-Dienste tragen OnlyShowIn=KDE. Xwayland (Steam,
 // Spiele, Horizon) startet niri bei Bedarf über xwayland-satellite.
 // dms-start nimmt die eigene Oberfläche (~/.local/share/dux-shell-ui), wenn sie zur dms-Version passt
-spawn-at-startup "dms-start"
+// OOMPolicy=continue: wird ein Prozess im Scope vom OOM-Killer beendet, bleibt die Shell trotzdem stehen
+spawn-at-startup "systemd-run" "--user" "--scope" "--collect" "--quiet" "--unit=dms-shell" "-p" "OOMPolicy=continue" "dms-start"
 // Nautilus im Hintergrund: öffnet Fenster sofort
 spawn-at-startup "nautilus" "--gapplication-service"
 {{- if eq .distro "gentoo" }}
