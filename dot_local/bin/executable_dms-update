@@ -45,6 +45,14 @@ done
 update() {
   local name=$1 repo=$2 asset=$3 dest=$4 url tag cur tmp want have bin
   if [ ! -x "$dest" ]; then
+    # Als Paket installiert (z. B. dms-greeter-RPM unter /usr/bin)? Dann
+    # aktualisiert es der Paketmanager, nicht dieses Skript.
+    local pkg_bin pkg
+    pkg_bin=$(command -v "$(basename "$dest")" 2>/dev/null || true)
+    if [ -n "$pkg_bin" ] && pkg=$(rpm -qf "$pkg_bin" 2>/dev/null); then
+      info "$name kommt aus dem Paket $pkg ($pkg_bin) – Update über dnf, hier übersprungen."
+      return 0
+    fi
     info "$name ist nicht installiert ($dest fehlt) – übersprungen."
     return 0
   fi
