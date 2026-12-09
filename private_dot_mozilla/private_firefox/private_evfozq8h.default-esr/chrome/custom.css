@@ -1,0 +1,8 @@
+/* Eigene Ergänzungen zu material-fox (wird von userChrome.css/userContent.css importiert). */
+
+/* <select>-Auswahllisten von Webseiten: material-fox erzwingt den Hintergrund des Themes,
+   Firefox setzt aber je Eintrag die Textfarbe der Seite (z. B. Bootstrap #495057)
+   → dunkle Schrift auf dunklem Grund. Deshalb auch die Textfarbe vom Theme nehmen. */
+#ContentSelectDropdown > menupopup :is(menuitem, menucaption):not([disabled="true"]) {
+  color: var(--md-text-primary) !important;
+}

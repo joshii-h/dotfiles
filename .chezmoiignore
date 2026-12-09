@@ -65,6 +65,12 @@ windows/**
 .config/environment.d/20-ssh-agent.conf
 .config/autostart/org.kde.xwaylandvideobridge.desktop
 {{- end }}
+# Firefox: eigene Ergänzungen zu material-fox; der Profilname ist
+# rechnerspezifisch (Battlestation, Firefox ESR) -> nur Gentoo.
+{{- if ne .distro "gentoo" }}
+.mozilla
+.mozilla/**
+{{- end }}
 # Von DMS erzeugt (dms setup, Farbschema) – nicht von chezmoi verwalten
 .config/niri/dms/**
 .config/nvim/colors/dms.lua
