@@ -8,6 +8,76 @@ _sysup_current() {
   print -P "%F{yellow}✗ Die .zshrc wurde seit dem Start dieser Shell geändert%f (sysup evtl. veraltet). Erst neu laden: %Bexec zsh%b"
   return 1
 }
+# --- sysup-Gerüst, gemeinsam für beide Distributionen -----------------------
+# Die drei Helfer arbeiten auf den lokalen Variablen von sysup (zsh sucht
+# Variablen im Aufrufer): all, want, jobpid, rest, names, logs, pids, logdir,
+# stamp und detach.
+#
+# Jobauswahl: liest --only/--skip JOBS (Komma-Liste) aus den Argumenten, alles
+# andere landet in rest. Füllt want (Job -> 1/0) und setzt jobpid je Job auf
+# "none": wartet ein Job auf einen, der nicht läuft, schlägt sein kill -0 fehl
+# und er startet sofort.
+_sysup_select() {
+  local mode="" n
+  local -a sel
+  local -i hit any=0
+  rest=()
+  while (( $# )); do
+    case $1 in
+      --only|--skip)
+        [[ -n $2 ]] || { print -P "%F{red}✗ $1 braucht eine Jobliste%f, z.B. $1 flatpak,rice"; return 2 }
+        [[ -n $mode && $mode != $1 ]] && { print -P "%F{red}✗ --only und --skip schliessen sich aus%f"; return 2 }
+        mode=$1; sel+=(${(s:,:)2}); shift ;;
+      *) rest+=("$1") ;;
+    esac
+    shift
+  done
+  for n in $sel; do
+    (( ${all[(Ie)$n]} )) || { print -P "%F{red}✗ Unbekannter Job:%f $n (möglich: ${(j:, :)all})"; return 2 }
+  done
+  for n in $all; do
+    hit=$(( ${sel[(Ie)$n]} > 0 ))
+    case $mode in
+      --only) want[$n]=$hit ;;
+      --skip) want[$n]=$(( ! hit )) ;;
+      *)      want[$n]=1 ;;
+    esac
+    jobpid[$n]=none
+    (( want[$n] )) && any=1
+  done
+  (( any )) || { print -P "%F{red}✗ Kein Job übrig%f - nichts zu tun"; return 2 }
+}
+# Startet Job $1 (Rest = Befehl oder Funktion) im Hintergrund, Ausgabe ins
+# Job-Log, und trägt ihn in names/logs/pids (gleicher Index = gleicher Job) und
+# jobpid ein. Nicht gewählte Jobs bleiben aus. Mit detach=1 läuft der Job per
+# setsid in einer eigenen Session und wird sofort disowned - dann muss er ein
+# Programm sein, keine Shell-Funktion.
+_sysup_start() {
+  local name=$1 log=$logdir/$1-$stamp.log
+  shift
+  (( ${want[$name]:-0} )) || return 0
+  if (( ${detach:-0} )); then
+    setsid "$@" &>$log &!
+  else
+    "$@" &>$log &
+  fi
+  jobpid[$name]=$!
+  names+=($name); logs+=($log); pids+=($!)
+}
+# Desktop-Benachrichtigung am Ende ($1 = Zusammenfassung, $2 = Dauer). Als
+# Fehler zählen "✗" (sysup-Reports), "!! " (ai-update) und das rote "EE" der
+# *-update-Skripte; dann bleibt die Meldung stehen, bis sie weggeklickt wird.
+_sysup_notify() {
+  (( $+commands[notify-send] )) || return 0
+  local -i nerr=$(grep -cE '✗|^!! |\[1;31mEE' $1)
+  if (( nerr )); then
+    notify-send -a sysup -u critical -i dialog-warning "sysup: fertig mit Fehlern" \
+      "$nerr Fehlerzeile(n) nach $2 - Zusammenfassung: $1" 2>/dev/null
+  else
+    notify-send -a sysup -i system-software-update "sysup fertig" "ohne Fehler nach $2" 2>/dev/null
+  fi
+  return 0
+}
 # Path (consolidated - no need for .deno/env and .local/bin/env)
 typeset -U path PATH
 export PATH="$HOME/.local/bin:$HOME/.deno/bin:$HOME/.juliaup/bin:$PATH"
@@ -229,11 +299,71 @@ _sysup_vbox() {
   return 0
 }
 
+# Die Jobs, die mehr als ein Befehl sind - _sysup_start lässt sie im Hintergrund
+# laufen; snap und jobpid kommen aus sysup.
+_sysup_job_dnf() {
+  local rc
+  _sysup_snap_rpm >$snap/dnf.before
+  # --no-best: hängt ein Paket an einem nachhinkenden Repo (z.B. libheif an
+  # libheif-freeworld aus RPM Fusion), bleibt nur dieses stehen, statt dass
+  # dnf die ganze Transaktion verwirft (2026-09-21: 146 Updates blockiert).
+  command sudo dnf up -y --no-best
+  rc=$?
+  _sysup_snap_rpm >$snap/dnf.after
+  print "__SYSUP_RC=$rc"
+}
+_sysup_job_flatpak() {
+  local rc
+  _sysup_snap_flatpak >$snap/flatpak.before
+  setsid flatpak upgrade -y
+  rc=$?
+  _sysup_snap_flatpak >$snap/flatpak.after
+  print "__SYSUP_RC=$rc"
+}
+_sysup_job_noson() {
+  local latest=$(curl -sf "https://api.github.com/repos/janbar/noson-app/releases/latest" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+  local current=$(cat ~/Applications/.noson-version 2>/dev/null)
+  if [[ -n "$latest" && "$latest" != "$current" ]]; then
+    curl -Lf -o ~/Applications/noson.AppImage "https://github.com/janbar/noson-app/releases/download/${latest}/noson-${latest}-x86_64.AppImage" \
+      && chmod +x ~/Applications/noson.AppImage \
+      && echo "$latest" > ~/Applications/.noson-version \
+      && echo "Updated: $current -> $latest"
+  else
+    echo "noson ${current:-unknown} is up to date"
+  fi
+}
+_sysup_job_claude() {
+  local rc
+  _sysup_snap_apt >$snap/claude.before
+  distrobox enter claude-desktop -- sh -c 'sudo apt-get update -q && sudo apt-get upgrade -y'
+  rc=$?
+  _sysup_snap_apt >$snap/claude.after
+  print "__SYSUP_RC=$rc"
+}
+# vbox wartet auf dnf, das evtl. gerade VirtualBox selbst aktualisiert.
+_sysup_job_vbox() {
+  print "wartet auf dnf ..."
+  while kill -0 ${jobpid[dnf]} 2>/dev/null; do sleep 2; done
+  _sysup_vbox
+}
+
 sysup() {
   _sysup_current || return 1
   if [[ "$1" == "-r" || "$1" == "--release" ]]; then
     _sysup_release "$2"
     return $?
+  fi
+  local -a all=(dnf flatpak rustup deno npm dotfiles noson claude rice plugins)
+  (( $+commands[VBoxManage] )) && all+=(vbox)
+  local -a rest names logs pids
+  local -A want jobpid
+  _sysup_select "$@" || return 2
+  if (( $#rest )); then
+    local -i bad=0
+    [[ $rest[1] == (-h|--help) ]] || { bad=2; print -P "%F{red}✗ Unbekannte Option:%f $rest[1]" }
+    print "sysup [--only JOBS|--skip JOBS]   oder   sysup -r [zielversion]"
+    print "  Jobs (Komma-Liste): ${(j:, :)all}"
+    return $bad
   fi
   # sudo -v fragt trotz NOPASSWD nach dem Passwort (zweite %wheel-Regel mit
   # Passwort); sudo -n true genügt als Vorab-Check.
@@ -242,85 +372,37 @@ sysup() {
   [[ -z $SSH_AUTH_SOCK && -S $XDG_RUNTIME_DIR/ssh-agent.socket ]] && export SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/ssh-agent.socket
   ssh-add -l &>/dev/null || { ssh-add ~/.ssh/id_ed25519 || return 1; }
   setopt LOCAL_OPTIONS NO_NOTIFY NO_MONITOR
-  local -a names=(dnf flatpak rustup deno npm dotfiles noson claude rice)
-  (( $+commands[VBoxManage] )) && names+=(vbox)
   # Logs der Paket-Jobs und die Zusammenfassung bleiben liegen (je die letzten
   # 10 Läufe), der Rest steckt danach in der Zusammenfassung.
   local logdir=$HOME/.cache/sysup stamp=$(date +%Y%m%d-%H%M%S)
   local snap=$logdir/snap-$stamp summary=$logdir/summary-$stamp.txt
   mkdir -p $snap
-  local -a logs pids
-  for n in $names; do logs+=($logdir/$n-$stamp.log); done
   local start=$SECONDS
-  {
-    _sysup_snap_rpm >$snap/dnf.before
-    # --no-best: hängt ein Paket an einem nachhinkenden Repo (z.B. libheif an
-    # libheif-freeworld aus RPM Fusion), bleibt nur dieses stehen, statt dass
-    # dnf die ganze Transaktion verwirft (2026-09-21: 146 Updates blockiert).
-    command sudo dnf up -y --no-best
-    rc=$?
-    _sysup_snap_rpm >$snap/dnf.after
-    print "__SYSUP_RC=$rc"
-  } &>"${logs[1]}" &
-  local dnf_pid=$!
-  pids+=($!)
-  {
-    _sysup_snap_flatpak >$snap/flatpak.before
-    setsid flatpak upgrade -y
-    rc=$?
-    _sysup_snap_flatpak >$snap/flatpak.after
-    print "__SYSUP_RC=$rc"
-  } &>"${logs[2]}" &
-  pids+=($!)
-  rustup update &>"${logs[3]}" &
-  pids+=($!)
-  deno upgrade &>"${logs[4]}" &
-  pids+=($!)
-  command sudo npm update -g --fund=false --loglevel=error &>"${logs[5]}" &
-  pids+=($!)
-  chezmoi update --no-tty &>"${logs[6]}" &
-  pids+=($!)
-  {
-    local latest=$(curl -sf "https://api.github.com/repos/janbar/noson-app/releases/latest" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
-    local current=$(cat ~/Applications/.noson-version 2>/dev/null)
-    if [[ -n "$latest" && "$latest" != "$current" ]]; then
-      curl -Lf -o ~/Applications/noson.AppImage "https://github.com/janbar/noson-app/releases/download/${latest}/noson-${latest}-x86_64.AppImage" \
-        && chmod +x ~/Applications/noson.AppImage \
-        && echo "$latest" > ~/Applications/.noson-version \
-        && echo "Updated: $current -> $latest"
-    else
-      echo "noson ${current:-unknown} is up to date"
-    fi
-  } &>"${logs[7]}" &
-  pids+=($!)
-  {
-    _sysup_snap_apt >$snap/claude.before
-    distrobox enter claude-desktop -- sh -c 'sudo apt-get update -q && sudo apt-get upgrade -y'
-    rc=$?
-    _sysup_snap_apt >$snap/claude.after
-    print "__SYSUP_RC=$rc"
-  } &>"${logs[8]}" &
-  pids+=($!)
+  _sysup_start dnf      _sysup_job_dnf
+  _sysup_start flatpak  _sysup_job_flatpak
+  _sysup_start rustup   rustup update
+  _sysup_start deno     deno upgrade
+  _sysup_start npm      command sudo npm update -g --fund=false --loglevel=error
+  _sysup_start dotfiles chezmoi update --no-tty
+  _sysup_start noson    _sysup_job_noson
+  _sysup_start claude   _sysup_job_claude
   # "rice": Teile des niri-Desktops, die nicht aus den Fedora-Quellen kommen,
   # sondern als Releases von GitHub - Dux Shell (`dms`, sha256-geprüft) und
   # uosc (Bedienleiste für mpv); dazu ordner-symbole (Akzent-Symboltheme nach
   # Papirus-Updates neu verknüpfen, neue Repos bekommen ihr Symbol) und
   # startbild (Plymouth folgt Hintergrund + Akzentfarbe, baut nur bei Änderung).
-  zsh -fc '$HOME/.local/bin/dms-update; r1=$?
+  _sysup_start rice zsh -fc '$HOME/.local/bin/dms-update; r1=$?
     $HOME/.local/bin/uosc-update; r2=$?
     $HOME/.local/bin/ordner-symbole; r3=$?
     $HOME/.local/bin/startbild; r4=$?
-    exit $(( r1 || r2 || r3 || r4 ))' &>"${logs[9]}" &
-  pids+=($!)
-  # vbox wartet auf dnf, das evtl. gerade VirtualBox selbst aktualisiert.
-  if (( ${#names} >= 10 )); then
-    {
-      print "wartet auf dnf ..."
-      while kill -0 $dnf_pid 2>/dev/null; do sleep 2; done
-      _sysup_vbox
-    } &>"${logs[10]}" &
-    pids+=($!)
-  fi
+    exit $(( r1 || r2 || r3 || r4 ))'
+  # "plugins": Erweiterungen von VS Code und die Neovim-Plugins (plugins-update).
+  # Die globalen npm-Pakete macht hier der Job npm (mit sudo). Wartet auf
+  # dotfiles, weil die lazy-lock.json von dort kommt.
+  _sysup_start plugins zsh -fc 'print "wartet auf dotfiles ..."
+    while kill -0 $1 2>/dev/null; do sleep 2; done
+    exec $HOME/.local/bin/plugins-update code nvim' _ ${jobpid[dotfiles]}
+  _sysup_start vbox _sysup_job_vbox
   local lines=$(( ${#names} + 2 ))
   local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' i=0 drawn=0
   tput civis 2>/dev/null
@@ -369,9 +451,11 @@ sysup() {
       local newest=$(rpm -q --last kernel-core 2>/dev/null | awk 'NR == 1 { print $1 }')
       [[ -n $newest && $newest != kernel-core-$(uname -r) ]] \
         && printf "  \033[33m!\033[0m Neustart nötig: Kernel %s installiert, %s läuft\n" "${newest#kernel-core-}" "$(uname -r)"
+      # Laufende Programme, die noch ersetzte Bibliotheken geladen haben.
+      (( $+commands[sysup-hinweise] )) && sysup-hinweise prozesse | sed 's/^ \* IMPORTANT: /  \x1b[33m!\x1b[0m /'
     fi
   done | tee $summary
-  rm -rf $snap ${logs[3,7]} ${logs[9,-1]}
+  rm -rf $snap ${logs:#*/(dnf|flatpak|claude)-<->-<->.log}
   local -a stale
   for n in dnf flatpak claude summary; do stale+=( $logdir/$n-*(Nom[11,-1]) ); done
   (( $#stale )) && rm -f $stale
@@ -380,6 +464,7 @@ sysup() {
   (( d >= 60 )) && dur+="$((d % 3600 / 60))m "
   dur+="$((d % 60))s"
   printf "\n\033[1;32m✓ Done in %s\033[0m  \033[2m(Zusammenfassung: %s)\033[0m\n" "$dur" "$summary"
+  _sysup_notify $summary $dur
 }
 
 # garantierter Cleanup des temp. Swap-Puffers ($1 = pfad); idempotent
@@ -812,8 +897,10 @@ _sysup_flatpak_summary() {
 # eine blosse PID in einem alten Lock koennte sonst einen fremden Prozess
 # treffen und sysup dauerhaft blockieren.
 _sysup_pidstart() {
-  [[ -r /proc/$1/stat ]] || return 1
-  local st=$(</proc/$1/stat)
+  # Der Prozess kann zwischen Prüfung und Lesen enden (kurze Jobs bei --only).
+  local st
+  { st=$(</proc/$1/stat) } 2>/dev/null || return 1
+  [[ -n $st ]] || return 1
   st=${st##*\) }            # comm kann Leerzeichen/Klammern enthalten
   print -r -- ${${=st}[20]}
 }
@@ -848,15 +935,22 @@ sysup() {
   _sysup_current || return 1
   # --shutdown / --reboot: nach dem kompletten Lauf ausschalten bzw. neustarten
   # (sysup-shutdown wartet auf den Lock, also auch auf die Zusammenfassung).
-  local -a after=()
-  while (( $# )); do
-    case $1 in
+  local -a all=(emerge flatpak dotfiles proton-ge steam ai firmware rice tools plugins)
+  local -a after=() rest names logs pids
+  local -A want jobpid
+  local -i detach=1
+  local n
+  _sysup_select "$@" || return 2
+  for n in $rest; do
+    case $n in
       --shutdown) after=(sysup-shutdown) ;;
       --reboot)   after=(sysup-shutdown --reboot) ;;
-      -h|--help)  print "sysup [--shutdown|--reboot]"; return 0 ;;
-      *) print -P "%F{red}✗ Unbekannte Option:%f $1"; return 2 ;;
+      -h|--help)
+        print "sysup [--only JOBS|--skip JOBS] [--shutdown|--reboot]"
+        print "  Jobs (Komma-Liste): ${(j:, :)all}"
+        return 0 ;;
+      *) print -P "%F{red}✗ Unbekannte Option:%f $n"; return 2 ;;
     esac
-    shift
   done
   # sudo -v fragt hier trotz NOPASSWD nach dem Passwort: sudoers hat fuer %wheel
   # zusaetzlich eine Regel MIT Passwort, und -v prueft alle passenden Regeln.
@@ -865,7 +959,6 @@ sysup() {
   # NO_BG_NICE: sonst liefen flatpak/chezmoi/ai mit nice +5 (emerge regelt
   # seine Prioritaet selbst ueber PORTAGE_NICENESS).
   setopt LOCAL_OPTIONS LOCAL_TRAPS NO_NOTIFY NO_MONITOR NO_BG_NICE
-  local -a names=(emerge flatpak dotfiles proton-ge ai steam firmware rice tools)
   # Das emerge-Log und die komplette Zusammenfassung bleiben liegen (je die
   # letzten 10 Laeufe): nach sysup-shutdown ist das Terminal weg, ohne
   # gespeicherte Zusammenfassung blieben Fehler von flatpak/ai/proton unsichtbar.
@@ -873,8 +966,6 @@ sysup() {
   mkdir -p $logdir
   # Die Job-Logs liegen neben dem emerge-Log (nicht in mktemp): wird die
   # Anzeige verlassen, bleiben sie so fuer die Fehlersuche erhalten.
-  local -a logs=($logdir/emerge-$stamp.log) pids
-  for n in ${names[2,-1]}; do logs+=($logdir/$n-$stamp.log); done
   local summary=$logdir/summary-$stamp.txt start=$SECONDS
   # Lock fuer sysup-shutdown: Shell-PID + PIDs aller Jobs. Bei regulaerem Ende
   # verschwindet er erst nach der gespeicherten Zusammenfassung.
@@ -910,7 +1001,7 @@ sysup() {
   local interrupted=0
   trap 'interrupted=1' INT TERM
   {
-    # Alle Jobs laufen per setsid in einer eigenen Session (sonst bekaeme emerge
+    # Alle Jobs laufen (über _sysup_start, detach=1) per setsid in einer eigenen Session (sonst bekaeme emerge
     # beim Schliessen des Terminals das SIGHUP und braeche mitten im Merge ab)
     # und werden mit &! sofort disowned: nach Strg+C ist MONITOR wieder an, und
     # zsh schickt beim exit/Schliessen jedem Job seiner Jobtabelle gezielt ein
@@ -931,7 +1022,7 @@ sysup() {
     # eclean-dist -d behaelt nur die Quellen installierter Pakete (Rebuilds
     # brauchen also keinen Download); -f schuetzt fetch-restricted Dateien, die
     # von Hand heruntergeladen wurden. Ohne das wuchs distfiles auf 89 GB.
-    setsid zsh -fc "$(functions _sysup_sync)"'
+    _sysup_start emerge zsh -fc "$(functions _sysup_sync)"'
       _sysup_sync
       # Sushi (Leertasten-Vorschau) vor dem Update an die Nautilus-Version
       # binden und danach die Schnittstelle pruefen - siehe sysup-sushi-nautilus.
@@ -953,12 +1044,13 @@ sysup() {
         command sudo eix-update -q && LC_ALL=C eix-test-obsolete
         echo __SYSUP_OBSOLETE_END__
       fi
-      echo "__SYSUP_RC=$rc"' &>"${logs[1]}" &!
-    local emerge_pid=$!
-    pids+=($emerge_pid)
+      # Offene Sicherheitsmeldungen, neuer Kernel, Prozesse mit ersetzten
+      # Bibliotheken - nur Hinweise, siehe sysup-hinweise.
+      (( $+commands[sysup-hinweise] )) && sysup-hinweise
+      echo "__SYSUP_RC=$rc"'
     # Die Snapshots vor/nach dem Upgrade liefern _sysup_flatpak_summary die
     # Versionen, die flatpak upgrade selbst nicht ausgibt.
-    setsid zsh -fc '_snap() {
+    _sysup_start flatpak zsh -fc '_snap() {
         local kind
         for kind in app runtime; do
           flatpak list --$kind --columns=ref,version | sed "s/^/__SYSUP_FP__\t$1\t$kind\t/"
@@ -967,21 +1059,16 @@ sysup() {
       _snap old
       flatpak upgrade -y; rc=$?
       _snap new
-      echo "__SYSUP_RC=$rc"' &>"${logs[2]}" &!
-    pids+=($!)
-    setsid chezmoi update --no-tty &>"${logs[3]}" &!
-    local dotfiles_pid=$!
-    pids+=($dotfiles_pid)
-    setsid $HOME/.local/bin/proton-ge-update &>"${logs[4]}" &!
-    local proton_pid=$!
-    pids+=($proton_pid)
+      echo "__SYSUP_RC=$rc"'
+    _sysup_start dotfiles  chezmoi update --no-tty
+    _sysup_start proton-ge $HOME/.local/bin/proton-ge-update
     # Spiele aktualisiert der Steam-Client selbst (AutoUpdateBehavior 0), er muss
     # nur laufen; SteamCMD bräuchte einen eigenen Login samt Steam Guard und
     # die Windows-Plattform pro Spiel. Gestartet wird erst nach proton-ge, weil
     # Steam neue Compat-Tools nur beim Start einliest. Steam selbst läuft per
     # setsid -f losgelöst weiter und steht nicht im Lock, sysup-shutdown wartet
     # also nicht auf die Downloads. Läuft der Watcher schon, lohnt der Start nicht.
-    setsid zsh -fc 'print "wartet auf proton-ge ..."
+    _sysup_start steam zsh -fc 'print "wartet auf proton-ge ..."
       while kill -0 $1 2>/dev/null; do sleep 2; done
       if pgrep -x steam >/dev/null; then
         print "Steam läuft bereits und aktualisiert die Spiele selbst"
@@ -992,21 +1079,19 @@ sysup() {
       else
         setsid -f steam -silent </dev/null &>/dev/null
         print "Steam im Hintergrund gestartet (-silent) - Spiele-Updates laufen dort"
-      fi' _ $proton_pid "${logs[4]}" &>"${logs[6]}" &!
-    pids+=($!)
+      fi' _ ${jobpid[proton-ge]} $logdir/proton-ge-$stamp.log
     # ai wartet auf dotfiles (frisch synchronisierte ai-Skripte + Hermes-Patch)
     # und auf die emerge-Kette, die evtl. gerade ROCm- oder Python-Libs
     # austauscht, gegen die pip baut und media-mcp neu startet.
-    setsid zsh -fc 'print "wartet auf emerge + dotfiles ..."
+    _sysup_start ai zsh -fc 'print "wartet auf emerge + dotfiles ..."
       while kill -0 $1 2>/dev/null || kill -0 $2 2>/dev/null; do sleep 2; done
-      exec $HOME/.local/share/ai/ai-update.sh' _ $emerge_pid $dotfiles_pid &>"${logs[5]}" &!
-    pids+=($!)
+      exec $HOME/.local/share/ai/ai-update.sh' _ ${jobpid[emerge]} ${jobpid[dotfiles]}
     # Firmware (fwupd/LVFS) nur pruefen, nie installieren: Updates brauchen oft
     # einen Neustart und koennen ein Geraet unbrauchbar machen. Das Log bleibt
     # leer, wenn es nichts gibt (oder fwupd scheitert) - dann zeigt die
     # Zusammenfassung den Abschnitt gar nicht. refresh endet mit 2, wenn die
     # Metadaten schon aktuell sind.
-    setsid zsh -fc '(( $+commands[fwupdmgr] )) || exit 0
+    _sysup_start firmware zsh -fc '(( $+commands[fwupdmgr] )) || exit 0
       timeout 120 fwupdmgr refresh </dev/null &>/dev/null
       timeout 120 fwupdmgr get-updates --json --no-unreported-check </dev/null 2>/dev/null \
         | python3 -Ic "
@@ -1021,19 +1106,17 @@ for d in devs:
         d.get(\"Name\", \"?\"), d.get(\"Version\", \"?\"), rel[0].get(\"Version\", \"?\")))
 if devs:
     print(\"    \\033[2minstallieren mit: fwupdmgr update (danach meist Neustart)\\033[0m\")
-"' &>"${logs[7]}" &!
-    pids+=($!)
+"'
     # "rice": Teile des niri-Desktops, die nicht aus Portage kommen, sondern
     # als Releases von GitHub - Dux Shell (`dms`, sha256-geprüft) und uosc
     # (Bedienleiste für mpv); dazu ordner-symbole (Akzent-Symboltheme nach
     # Papirus-Updates neu verknüpfen, neue Repos bekommen ihr Symbol) und
     # grub-theme (GRUB folgt Hintergrund + Akzentfarbe, baut nur bei Änderung).
-    setsid zsh -fc '$HOME/.local/bin/dms-update; r1=$?
+    _sysup_start rice zsh -fc '$HOME/.local/bin/dms-update; r1=$?
       $HOME/.local/bin/uosc-update; r2=$?
       $HOME/.local/bin/ordner-symbole; r3=$?
       $HOME/.local/bin/grub-theme; r4=$?
-      exit $(( r1 || r2 || r3 || r4 ))' &>"${logs[8]}" &!
-    pids+=($!)
+      exit $(( r1 || r2 || r3 || r4 ))'
     # "tools": Kommandozeilen-Werkzeuge ausserhalb von Portage, per go install
     # gebaut (vt = VirusTotal-CLI), und lichii-update (Switch-2-Emulator als
     # AppImage von GitHub, sha256-geprüft, laeuft nur im emu-kaefig). Wartet auf
@@ -1041,14 +1124,24 @@ if devs:
     # in ~/Projects/cad, uv) wartet zusaetzlich auf die emerge-Kette: tauscht
     # die gerade Python aus, scheiterte der Rauchtest und das Upgrade wuerde
     # grundlos zurueckgerollt.
-    setsid zsh -fc 'while kill -0 $1 2>/dev/null; do sleep 2; done
+    _sysup_start tools zsh -fc 'while kill -0 $1 2>/dev/null; do sleep 2; done
       $HOME/.local/bin/vt-update; r1=$?
       $HOME/.local/bin/lichii-update; r3=$?
       print "wartet auf emerge ..."
       while kill -0 $2 2>/dev/null; do sleep 2; done
       $HOME/.local/bin/cad-update; r2=$?
-      exit $(( r1 || r2 || r3 ))' _ $dotfiles_pid $emerge_pid &>"${logs[9]}" &!
-    pids+=($!)
+      exit $(( r1 || r2 || r3 ))' _ ${jobpid[dotfiles]} ${jobpid[emerge]}
+    # "plugins": Erweiterungen von VS Code, globale npm-Pakete und die
+    # Neovim-Plugins (plugins-update); dazu prüft ollama-update, ob Modelle neu
+    # veröffentlicht wurden - gezogen wird erst nach Rückfrage am Ende des Laufs.
+    # Wartet nur auf dotfiles (lazy-lock.json, frische Skripte): bis chezmoi
+    # fertig ist, steckt die emerge-Kette noch im Sync und tauscht weder node
+    # noch nvim aus.
+    _sysup_start plugins zsh -fc 'print "wartet auf dotfiles ..."
+      while kill -0 $1 2>/dev/null; do sleep 2; done
+      $HOME/.local/bin/plugins-update; r1=$?
+      $HOME/.local/bin/ollama-update --check; r2=$?
+      exit $(( r1 || r2 ))' _ ${jobpid[dotfiles]}
     _sysup_lock_update $lock $$ $pids
     trap "_sysup_lock_update ${(q)lock} $pids" EXIT
     local lines=$(( ${#names} + 2 ))
@@ -1118,16 +1211,27 @@ if devs:
     # nach einem Tag weg.
     # Das flatpak-Log bleibt wie das emerge-Log (die Zusammenfassung verweist
     # bei Fehlern darauf).
-    rm -f ${logs[3,-1]}
+    rm -f ${logs:#*/(emerge|flatpak)-<->-<->.log}
     local -a stale=( $logdir/emerge-*.log(Nom[11,-1]) $logdir/flatpak-*.log(Nom[11,-1])
                      $logdir/summary-*.txt(Nom[11,-1]) $logdir/shutdown-*.log(Nom[11,-1])
-                     $logdir/(dotfiles|proton-ge|ai|steam|firmware|rice|tools)-*.log(Nmh+24) )
+                     $logdir/(dotfiles|proton-ge|ai|steam|firmware|rice|tools|plugins)-*.log(Nmh+24) )
     (( $#stale )) && rm -f $stale
     local -i d=$((SECONDS - start)); local dur=""
     (( d >= 3600 )) && dur="$((d / 3600))h "
     (( d >= 60 )) && dur+="$((d % 3600 / 60))m "
     dur+="$((d % 60))s"
     printf "\n\033[1;32m✓ Done in %s\033[0m  \033[2m(Zusammenfassung: %s)\033[0m\n" "$dur" "$summary"
+    # Ab hier nur, wenn jemand am Rechner bleibt: vor dem Ausschalten liest
+    # niemand eine Benachrichtigung und niemand beantwortet eine Frage.
+    if (( ! $#after && ! $#watcher )); then
+      _sysup_notify $summary $dur
+      # Neu veröffentlichte Ollama-Modelle (vom Job plugins gemeldet) erst jetzt
+      # und nur auf Rückfrage ziehen; ohne Antwort binnen 60 s gilt Nein.
+      if [[ -t 0 ]] && (( $+commands[ollama-update] )) && grep -q "Ollama: .* neu veröffentlicht" $summary; then
+        print
+        ollama-update
+      fi
+    fi
   } always {
     _sysup_lock_update $lock $pids
     tput cnorm 2>/dev/null

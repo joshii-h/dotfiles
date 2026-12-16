@@ -9,6 +9,7 @@ windows/**
 .local/bin/sysup-shutdown
 .local/bin/emerge-mon
 .local/bin/sysup-sushi-nautilus
+.local/bin/ollama-update
 .local/bin/emu-kaefig
 .local/bin/lichii
 .local/bin/lichii-update

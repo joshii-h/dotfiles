@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+#
+# sysup-hinweise — meldet nach dem Update, was noch Aufmerksamkeit braucht.
+#
+# Läuft am Ende der emerge-Kette von sysup. Ändert nichts am System und
+# schreibt nur Zeilen im Portage-Stil (" * IMPORTANT: ..."), die sysup in der
+# Zusammenfassung als Hinweis zeigt:
+#
+#   glsa      Sicherheitsmeldungen, die das System nach dem Update noch betreffen
+#   kernel    ein neuerer Kernel ist installiert, als gerade läuft
+#   prozesse  laufende Programme, die noch ersetzte Bibliotheken geladen haben
+#
+# Offene Konfigurationsdateien (._cfg) und ungelesene News meldet Portage
+# selbst in derselben Form.
+#
+#   sysup-hinweise            # alle Hinweise
+#   sysup-hinweise prozesse   # nur die genannten (Fedora: Kernel meldet sysup selbst)
+#
+set -uo pipefail
+
+PARTS=(glsa kernel prozesse)
+
+note() { printf ' * IMPORTANT: %s\n' "$*"; }
+
+part_glsa() {
+  command -v glsa-check >/dev/null || return 0
+  local -a glsa
+  local more=""
+  mapfile -t glsa < <(glsa-check -t affected 2>/dev/null | grep -E '^[0-9]{6}-[0-9]+$')
+  (( ${#glsa[@]} )) || return 0
+  (( ${#glsa[@]} > 5 )) && more=" …"
+  note "${#glsa[@]} Sicherheitsmeldung(en) betreffen dieses System: ${glsa[*]:0:5}${more} - Details: glsa-check -l affected"
+}
+
+part_kernel() {
+  local running newest k
+  running=$(uname -r)
+  newest=$(for k in /boot/vmlinuz-*; do
+             [[ -e $k && $k != *.old ]] && printf '%s\n' "${k#/boot/vmlinuz-}"
+           done | sort -V | tail -1)
+  if [[ -n $newest && $newest != "$running" && -d /lib/modules/$newest ]]; then
+    note "Kernel ${newest} ist installiert, es läuft noch ${running} - Neustart nötig"
+  fi
+}
+
+# Nach einem Bibliotheks-Update halten laufende Programme die alte, bereits
+# gelöschte Datei weiter offen. Gezählt werden nur .so-Dateien aus den
+# Systempfaden (nicht memfd, /dev/shm oder Caches im Home).
+part_prozesse() {
+  local -a pids exes
+  local names
+  mapfile -t pids < <(sudo -n awk '
+  /\.so[^ ]* \(deleted\)$/ && $6 ~ /^\/(usr|lib|lib64|opt)\// {
+    split(FILENAME, p, "/"); print p[3]
+  }' /proc/[0-9]*/maps 2>/dev/null | sort -un)
+  (( ${#pids[@]} )) || return 0
+  # Ein sudo für alle: readlink auf /proc/PID/exe fremder Benutzer braucht root.
+  exes=("${pids[@]/#//proc/}"); exes=("${exes[@]/%//exe}")
+  names=$(sudo -n readlink "${exes[@]}" 2>/dev/null \
+            | sed -e 's/ (deleted)$//' -e 's#.*/##' | sort | uniq -c | sort -rn \
+               | awk 'NR <= 8 { printf "%s%s%s", (NR > 1 ? ", " : ""), $2, ($1 > 1 ? " " $1 "×" : "") }
+                      END { if (NR > 8) printf ", …" }')
+  [[ -n $names ]] && note "${#pids[@]} laufende Prozesse nutzen ersetzte Bibliotheken (${names}) - Neuanmeldung oder Neustart räumt auf"
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+(( $# )) || set -- "${PARTS[@]}"
+for p in "$@"; do
+  [[ " ${PARTS[*]} " == *" $p "* ]] || { printf 'Unbekannter Hinweis: %s (möglich: %s)\n' "$p" "${PARTS[*]}" >&2; exit 2; }
+done
+for p in "$@"; do "part_$p"; done
+exit 0

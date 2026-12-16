@@ -6,7 +6,7 @@ chezmoi-managed dotfiles for **Fedora** (primary) and **Gentoo**.
 
 | File | Template | Notes |
 |---|---|---|
-| `~/.config/zsh/.zshrc` | Yes | `sysup()` per distro (dnf on Fedora, emerge on Gentoo) |
+| `~/.config/zsh/.zshrc` | Yes | `sysup()` per distro (dnf on Fedora, emerge on Gentoo); `sysup --only JOBS` / `--skip JOBS` limits the run to some jobs, a desktop notification reports the result |
 | `~/.zshenv` | Yes | Cargo env — sourced only if `~/.cargo/env` exists |
 | `~/.config/git/config` | Yes | delta pager, user/email per distro |
 | `~/.config/git/ignore` | No | Global gitignore |
