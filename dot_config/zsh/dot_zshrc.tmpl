@@ -1014,6 +1014,9 @@ sysup() {
     # @preserved-rebuild baut Pakete neu, die nach einem Bibliotheks-Update
     # noch an der alten, von Portage aufbewahrten .so haengen (ohne Funde ein
     # No-op). Ohne die Stufe blieb so eine Altlast wochenlang liegen.
+    # --changed-deps=n ist dort Pflicht: mit dem --changed-deps=y aus
+    # EMERGE_DEFAULT_OPTS loest emerge das Set zu "Nothing to merge" auf und die
+    # Stufe tat still nichts (2026-12-16: rpcs3 hing an librtmidi.so.7).
     # eclean-kernel laeuft am Ende der emerge-Kette, weil emerge zuvor evtl. einen
     # neuen Kernel installiert hat. -n 2 = der neueste plus ein Reserve-Kernel;
     # der laufende Kernel wird zusaetzlich immer geschuetzt (z.B. wenn nach einem
@@ -1029,7 +1032,7 @@ sysup() {
       (( $+commands[sysup-sushi-nautilus] )) && sysup-sushi-nautilus pin
       true \
         && echo __SYSUP_STAGE=world         && command sudo emerge -uDN --with-bdeps=y --changed-deps=y @world \
-        && echo __SYSUP_STAGE=preserved-rebuild && command sudo emerge @preserved-rebuild \
+        && echo __SYSUP_STAGE=preserved-rebuild && command sudo emerge --changed-deps=n @preserved-rebuild \
         && echo __SYSUP_STAGE=depclean      && command sudo emerge --depclean \
         && echo __SYSUP_STAGE=eclean-kernel && command sudo eclean-kernel -n 2 \
         && echo __SYSUP_STAGE=eclean-dist   && command sudo eclean-dist -d -f
