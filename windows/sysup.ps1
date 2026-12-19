@@ -17,8 +17,15 @@
     wsl       WSL-Kernel + apt in allen WSL-Distros
     dev       rustup, npm -g, scoop, pip (alle Pythons; Umgebungen mit lokalen
               Builds wie torch+rocm nur melden), cargo install-update, dotnet tools,
-              bun, PowerShell-Module, choco (startet erst nach winget, damit sich
-              die MSI-Installer nicht gegenseitig blockieren)
+              bun, PowerShell-Module des Benutzers
+    devadm    Admin-Teil von dev (läuft automatisch mit dev): pip für Pythons
+              ausserhalb des Benutzerprofils, systemweite PowerShell-Module, choco
+              (startet erst nach winget, damit sich die MSI-Installer nicht
+              gegenseitig blockieren)
+
+  Admin-Rechte: dotfiles und dev laufen als Benutzer im aufrufenden Fenster, der
+  Rest in einem versteckten erhöhten Helfer. Das Fenster zeigt alle Jobs an. Aus
+  einer Admin-Shell gestartet läuft alles direkt erhöht.
 
   Logs und Zusammenfassungen: %LOCALAPPDATA%\sysup (die letzten 10 Läufe).
   Während des Laufs bricht ein Wächter angekündigte (zeitverzögerte) Neustarts ab.
@@ -35,37 +42,37 @@
 param(
     [string[]]$Only,
     [string[]]$Skip,
-    [switch]$Attended
+    [switch]$Attended,
+    # intern: so startet das unerhöhte sysup seinen versteckten Admin-Helfer
+    [switch]$Worker,
+    [string]$Stamp,
+    [int]$ParentPid
 )
 # "a,b" kommt über pwsh -File als ein String an -> aufteilen und prüfen
 $valid = 'dotfiles','winget','windows','store','defender','wsl','dev'
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
 $Skip = @($Skip | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
-$bad = @($Only + $Skip | Where-Object { $_ -notin $valid })
+$bad = @($Only + $Skip | Where-Object { $_ -notin $valid -and -not ($Worker -and $_ -eq 'devadm') })
 if ($bad) { Write-Host "Unbekannte Jobs: $($bad -join ', ') (gültig: $($valid -join ', '))" -ForegroundColor Red; exit 2 }
 
 $ErrorActionPreference = 'Continue'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Write-Host 'sysup braucht Admin-Rechte – starte erhöht neu …' -ForegroundColor Yellow
-    $a = @('-NoProfile','-NoExit','-File',"`"$PSCommandPath`"")
-    if ($Only) { $a += '-Only'; $a += ($Only -join ',') }
-    if ($Skip) { $a += '-Skip'; $a += ($Skip -join ',') }
-    if ($Attended) { $a += '-Attended' }
-    Start-Process (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $a
-    return
-}
 
 $userHome = $env:USERPROFILE   # nicht $PWD: erhöht startet die Shell oft in System32
 $cfgDir   = Join-Path $userHome '.config\sysup'
 $logDir   = Join-Path $userHome 'AppData\Local\sysup'
-$stamp    = Get-Date -Format 'yyyyMMdd-HHmmss'
+if (-not $Stamp) { $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss' }
 New-Item -ItemType Directory -Force $logDir, $cfgDir | Out-Null
 
-$jobs = $valid
-if ($Only) { $jobs = $jobs | Where-Object { $_ -in $Only } }
-if ($Skip) { $jobs = $jobs | Where-Object { $_ -notin $Skip } }
-$jobs = @($jobs)
+if ($Worker) { $jobs = @($Only) }
+else {
+    $jobs = $valid
+    if ($Only) { $jobs = $jobs | Where-Object { $_ -in $Only } }
+    if ($Skip) { $jobs = $jobs | Where-Object { $_ -notin $Skip } }
+    $jobs = @($jobs)
+    # dev hat einen Admin-Teil (choco, systemweite Pythons und Module) als eigenen Job
+    if ('dev' -in $jobs) { $jobs += 'devadm' }
+}
 
 # --- Ausnahmeliste für winget ---------------------------------------------------
 # Eine ID pro Zeile, Text nach # = Begründung. "~ID" = nur mit -Attended.
@@ -128,10 +135,13 @@ $jobScripts.winget = {
         [pscustomobject]@{ Id = ($_.Id -replace '^(MSIX\\[^_]+)_\d+(\.\d+)*_', '$1_'); Name = $_.Name; Version = $_.InstalledVersion } } }
     & $snap | Export-Clixml $snapBefore
     $ups = Get-WinGetPackage | Where-Object { $_.IsUpdateAvailable }
+    $total = @($ups | Where-Object { $_.Id -notin $skip -and $_.Id -notin $selfHosted }).Count
+    $n = 0
     foreach ($p in $ups) {
         if ($p.Id -in $skip)       { "  ⊘ übersprungen (winget-skip.txt): $($p.Name) $($p.InstalledVersion) -> $($p.AvailableVersions[0])"; continue }
         if ($p.Id -in $selfHosted) { "  ⊘ übersprungen (läuft gerade, sysup würde sich selbst beenden): $($p.Name)"; continue }
-        "… $($p.Name) $($p.InstalledVersion) -> $($p.AvailableVersions[0])"
+        $n++
+        "… [$n/$total] $($p.Name) $($p.InstalledVersion) -> $($p.AvailableVersions[0])"
         foreach ($try in 1, 2) {
             $out = winget upgrade --id $p.Id --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Out-String
             $rc = $LASTEXITCODE
@@ -168,20 +178,32 @@ $jobScripts.windows = {
         [void]$todo.Add($u)
     }
     if ($todo.Count -eq 0) { if (-not $pending) { "  ✓ Windows ist aktuell" }; return }
-    "… lade $($todo.Count) Updates"
-    $d = $s.CreateUpdateDownloader(); $d.Updates = $todo; [void]$d.Download()
-    $inst = New-Object -ComObject Microsoft.Update.UpdateColl
-    foreach ($u in $todo) { if ($u.IsDownloaded) { [void]$inst.Add($u) } else { "  ! Download fehlgeschlagen: $($u.Title)" } }
+    # einzeln laden und installieren, damit die Anzeige "[2/5] Titel" zeigen kann
+    $d = $s.CreateUpdateDownloader()
+    $inst = @()
+    for ($n = 0; $n -lt $todo.Count; $n++) {
+        $u = $todo.Item($n)
+        "… lade [$($n + 1)/$($todo.Count)] $($u.Title)"
+        $one = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$one.Add($u)
+        try { $d.Updates = $one; [void]$d.Download() } catch { "… Download: $($_.Exception.Message)" }
+        if ($u.IsDownloaded) { $inst += $u } else { "  ! Download fehlgeschlagen: $($u.Title)" }
+    }
     if ($inst.Count -eq 0) { return }
-    "… installiere $($inst.Count) Updates"
-    $i = $s.CreateUpdateInstaller(); $i.Updates = $inst; $i.ForceQuiet = $true
-    $res = $i.Install()
+    $i = $s.CreateUpdateInstaller(); $i.ForceQuiet = $true
+    $needReboot = $false
     for ($n = 0; $n -lt $inst.Count; $n++) {
-        $rc = $res.GetUpdateResult($n).ResultCode   # 2=ok 3=ok mit Fehlern 4=Fehler 5=abgebrochen
-        $t = $inst.Item($n).Title
+        $t = $inst[$n].Title
+        "… installiere [$($n + 1)/$($inst.Count)] $t"
+        $one = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$one.Add($inst[$n])
+        try {
+            $i.Updates = $one
+            $res = $i.Install()
+            $rc = $res.GetUpdateResult(0).ResultCode   # 2=ok 3=ok mit Fehlern 4=Fehler 5=abgebrochen
+            if ($res.RebootRequired) { $needReboot = $true }
+        } catch { $rc = "Fehler: $($_.Exception.Message)" }
         switch ($rc) { 2 { "    ↑ $t" } 3 { "    ↑ $t (mit Fehlern)" } default { "  ✗ $t (Ergebnis $rc)" } }
     }
-    if ($res.RebootRequired) { "  ⟳ Neustart nötig, um die Windows-Updates abzuschliessen (sysup startet nie selbst neu)" }
+    if ($needReboot) { "  ⟳ Neustart nötig, um die Windows-Updates abzuschliessen (sysup startet nie selbst neu)" }
 }
 
 $jobScripts.store = {
@@ -221,14 +243,17 @@ $jobScripts.wsl = {
     }
 }
 
+# dev und devadm teilen sich den Block: $adminPart = $false ist der Benutzer-Teil,
+# $true der Teil, der Admin-Rechte braucht.
 $jobScripts.dev = {
-    if (Get-Command rustup -EA SilentlyContinue) {
+    param($adminPart)
+    if (-not $adminPart -and (Get-Command rustup -EA SilentlyContinue)) {
         "… rustup update"
         $o = rustup update 2>&1 | Out-String
         ($o -split "`r?`n") | Where-Object { $_ -match 'updated -|installed -' } | ForEach-Object { "    ↑ rustup: $($_.Trim())" }
         if ($o -match 'unchanged') { "  ✓ Rust-Toolchains aktuell" }
     }
-    if (Get-Command npm -EA SilentlyContinue) {
+    if (-not $adminPart -and (Get-Command npm -EA SilentlyContinue)) {
         "… npm -g update"
         $out = (npm outdated -g --json 2>$null | Out-String)
         $old = if ($out.Trim()) { $out | ConvertFrom-Json } else { $null }
@@ -237,7 +262,7 @@ $jobScripts.dev = {
             foreach ($p in $old.PSObject.Properties) { "    ↑ npm: $($p.Name)  $($p.Value.current) → $($p.Value.latest)" }
         } else { "  ✓ npm-Globalpakete aktuell" }
     }
-    if (Get-Command scoop -EA SilentlyContinue) {
+    if (-not $adminPart -and (Get-Command scoop -EA SilentlyContinue)) {
         "… scoop update"
         # scoop schreibt per Write-Host -> *>&1, sonst landet nichts in $o
         scoop update *>&1 | Out-Null
@@ -252,7 +277,9 @@ $jobScripts.dev = {
         # damit nicht jeder Lauf dasselbe hoch- und wieder runterzieht.
         $norm = { param($n) ($n -replace '[-_.]+', '-').ToLowerInvariant() }
         $freeze = { param($exe) $h = @{}; & $exe -m pip list --format=freeze --disable-pip-version-check 2>$null | ForEach-Object { if ($_ -match '^([^=\s]+)==(.+)$') { $h[(& $norm $Matches[1])] = $Matches[2] } }; $h }
-        $pys = py -0p 2>$null | ForEach-Object { if ($_ -match '-V:(\S+)\s+\*?\s*(\S.*)$') { [pscustomobject]@{ V = $Matches[1]; Exe = $Matches[2].Trim() } } }
+        # Pythons im Benutzerprofil gehören zum Benutzer-Teil, alle anderen (z.B. C:\Python313) zum Admin-Teil
+        $pys = py -0p 2>$null | ForEach-Object { if ($_ -match '-V:(\S+)\s+\*?\s*(\S.*)$') { [pscustomobject]@{ V = $Matches[1]; Exe = $Matches[2].Trim() } } } |
+            Where-Object { ($_.Exe -like "$env:USERPROFILE\*") -ne [bool]$adminPart }
         foreach ($p in $pys) {
             "… pip (Python $($p.V))"
             $holdDir = Join-Path $env:LOCALAPPDATA 'sysup'; New-Item -ItemType Directory -Force $holdDir | Out-Null
@@ -319,7 +346,7 @@ $jobScripts.dev = {
             if ($LASTEXITCODE -ne 0) { $chk | ForEach-Object { "  ! pip $($p.V): $_" } }
         }
     }
-    if (Get-Command cargo-install-update -EA SilentlyContinue) {
+    if (-not $adminPart -and (Get-Command cargo-install-update -EA SilentlyContinue)) {
         # Nur prüfen (-l), installiert wird per cargo-binstall: fertige Release-Programme.
         # Lokal kompilierte .exe blockiert Smart App Control (os error 4551).
         "… cargo install-update -l"
@@ -344,7 +371,7 @@ $jobScripts.dev = {
             } else { "  ! cargo: Updates verfügbar ($($need -join ', ')), aber cargo-binstall fehlt" }
         }
     }
-    if (Get-Command dotnet -EA SilentlyContinue) {
+    if (-not $adminPart -and (Get-Command dotnet -EA SilentlyContinue)) {
         $tools = @(dotnet tool list -g 2>$null | Select-Object -Skip 2 | Where-Object { $_.Trim() })
         if ($tools.Count) {
             "… dotnet tool update"
@@ -353,7 +380,7 @@ $jobScripts.dev = {
             if ($o -notmatch 'was successfully updated') { "  ✓ .NET-Tools aktuell" }
         }
     }
-    if (Get-Command bun -EA SilentlyContinue) {
+    if (-not $adminPart -and (Get-Command bun -EA SilentlyContinue)) {
         "… bun upgrade"
         $o = bun upgrade 2>&1 | Out-String
         if ($o -match 'Upgraded') { "    ↑ bun: $((($o.Trim() -split "`r?`n") | Where-Object { $_ -match 'Upgraded' } | Select-Object -First 1).Trim())" } else { "  ✓ bun aktuell" }
@@ -361,7 +388,7 @@ $jobScripts.dev = {
     }
     if (Get-Command Update-PSResource -EA SilentlyContinue) {
         "… PowerShell-Module"
-        foreach ($scope in 'CurrentUser', 'AllUsers') {
+        foreach ($scope in $(if ($adminPart) { 'AllUsers' } else { 'CurrentUser' })) {
             foreach ($m in @(Get-InstalledPSResource -Scope $scope -EA SilentlyContinue | Group-Object Name)) {
                 $cur = ($m.Group | Sort-Object Version -Descending | Select-Object -First 1).Version
                 $latest = (Find-PSResource $m.Name -EA SilentlyContinue).Version
@@ -372,7 +399,7 @@ $jobScripts.dev = {
             }
         }
     }
-    if (Get-Command choco -EA SilentlyContinue) {
+    if ($adminPart -and (Get-Command choco -EA SilentlyContinue)) {
         "… choco upgrade all"
         $o = choco upgrade all -y --no-progress 2>&1 | Out-String
         ($o -split "`r?`n") | Where-Object { $_ -match 'upgraded \d+/\d+|^ - ' -and $_ -notmatch 'pending system reboot' } | ForEach-Object { "  $($_.Trim())" }
@@ -382,69 +409,157 @@ $jobScripts.dev = {
 # --- Jobs starten ---------------------------------------------------------------
 $snapB = Join-Path $logDir "winget-before-$stamp.xml"
 $snapA = Join-Path $logDir "winget-after-$stamp.xml"
-$running = @{}
 $start = Get-Date
 
-function Start-SysupJob($j) {
-    $log = Join-Path $logDir "$j-$stamp.log"
-    $args_ = switch ($j) {
-        'winget'   { ,@($wingetSkip, $selfHosted, $snapB, $snapA) }
-        'dotfiles' { ,@(,(Join-Path $userHome 'Projects\dotfiles')) }
-        default    { ,@() }
-    }
-    $script:running[$j] = @{
-        Log = $log
-        Job = Start-Job -Name "sysup-$j" -ScriptBlock {
-            param($sb, $a, $log)
-            # Jobs erben sonst Codepage 850 -> git/winget-Umlaute und ↑ kämen kaputt an
-            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-            $env:WSL_UTF8 = '1'
-            $sb = [scriptblock]::Create($sb)
-            try { & $sb @a *>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append | Out-Null; "__SYSUP_RC=0" | Add-Content $log }
-            catch { "  ✗ Abbruch: $_" | Add-Content $log; "__SYSUP_RC=1" | Add-Content $log }
-        } -ArgumentList $jobScripts[$j].ToString(), $args_, $log
+# Desktop sauber halten: Verknüpfungen, die Installer während des Laufs neu anlegen,
+# kommen am Ende wieder weg. Was vorher da war, bleibt.
+$desktops = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory')) | Where-Object { $_ }
+function Get-DesktopLinks { Get-ChildItem $desktops -Filter *.lnk -File -EA SilentlyContinue | ForEach-Object FullName }
+$linksBefore = @(Get-DesktopLinks)
+$deskFile = Join-Path $logDir "desktop-$Stamp.log"   # was der Admin-Helfer entfernt hat
+function Remove-NewDesktopLinks {
+    foreach ($l in @(Get-DesktopLinks | Where-Object { $_ -notin $linksBefore })) {
+        try { Remove-Item -LiteralPath $l -Force -EA Stop; Split-Path $l -Leaf } catch {}
     }
 }
 
-# dev (choco) erst nach winget: parallele MSI-Installer scheitern mit 1618
-$deferred = if ('dev' -in $jobs -and 'winget' -in $jobs) { 'dev' } else { $null }
+# Ohne Admin-Rechte gestartet: die Jobs, die sie brauchen, übernimmt ein versteckter
+# erhöhter Helfer (-Worker); dieses Fenster führt den Rest selbst aus und zeigt alles an.
+# Beide Seiten sprechen nur über die Logdateien miteinander.
+$adminJobs = 'winget','windows','store','defender','wsl','devadm'
+$remote = @(if (-not $isAdmin -and -not $Worker) { $jobs | Where-Object { $_ -in $adminJobs } })
+$local  = @($jobs | Where-Object { $_ -notin $remote })
+$logOf  = @{}; foreach ($j in $jobs) { $logOf[$j] = Join-Path $logDir "$j-$Stamp.log" }
+$stopFile = Join-Path $logDir "stop-$Stamp"
+$running = @{}   # lokale Jobs
+$helper = $null
+$jobScripts.devadm = $jobScripts.dev
+
+# Übliche Dauer je Job = Median der letzten 10 regulär beendeten Läufe (dauer.csv: Job;Sekunden;Lauf)
+$histFile = Join-Path $logDir 'dauer.csv'
+$hist = @(if (Test-Path $histFile) { Import-Csv $histFile -Delimiter ';' -Header Job, Secs, Stamp })
+$usual = @{}
+foreach ($g in ($hist | Group-Object Job)) {
+    $v = @($g.Group | Select-Object -Last 10 | ForEach-Object { [double]$_.Secs } | Sort-Object)
+    $usual[$g.Name] = $v[[int][Math]::Floor(($v.Count - 1) / 2)]
+}
+
+# 42 s / 10 min 03 s / 1 h 05 min
+function Format-Dauer([timespan]$t) {
+    if ($t.TotalHours -ge 1)       { '{0} h {1:00} min' -f [int][Math]::Floor($t.TotalHours), $t.Minutes }
+    elseif ($t.TotalMinutes -ge 1) { '{0} min {1:00} s' -f $t.Minutes, $t.Seconds }
+    else                           { '{0} s' -f [Math]::Max(0, $t.Seconds) }
+}
+
+function Start-SysupJob($j) {
+    $log = $logOf[$j]
+    # Die Logdatei markiert den Start (Erstellzeit) – auch für das Fenster, das nur zuschaut
+    New-Item -ItemType File -Force $log | Out-Null
+    $args_ = switch ($j) {
+        'winget'   { ,@($wingetSkip, $selfHosted, $snapB, $snapA) }
+        'dotfiles' { ,@(,(Join-Path $userHome 'Projects\dotfiles')) }
+        'dev'      { ,@(,$false) }
+        'devadm'   { ,@(,$true) }
+        default    { ,@() }
+    }
+    $script:running[$j] = Start-Job -Name "sysup-$j" -ScriptBlock {
+        param($sb, $a, $log)
+        # Jobs erben sonst Codepage 850 -> git/winget-Umlaute und ↑ kämen kaputt an
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $env:WSL_UTF8 = '1'
+        $sb = [scriptblock]::Create($sb)
+        try { & $sb @a *>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append | Out-Null; "__SYSUP_RC=0" | Add-Content $log }
+        catch { "  ✗ Abbruch: $_" | Add-Content $log; "__SYSUP_RC=1" | Add-Content $log }
+    } -ArgumentList $jobScripts[$j].ToString(), $args_, $log
+}
+
+function Test-WorkerAlive {
+    if (-not $helper) { return $false }
+    try { -not $helper.HasExited } catch { -not $helper.WaitForExit(0) }
+}
+
+# Zustand eines Jobs aus seiner Logdatei: wartet (noch kein Log), läuft, fertig
+function Get-SysupState($j) {
+    $log = $logOf[$j]
+    $alive = if ($j -in $remote) { Test-WorkerAlive } else { -not $running.ContainsKey($j) -or $running[$j].State -eq 'Running' }
+    if (-not (Test-Path $log)) { return @{ State = $(if ($alive) { 'wartet' } else { 'fertig' }) } }
+    $f = Get-Item $log
+    $last = "$(Get-Content $log -Tail 1 -EA SilentlyContinue)".Trim()
+    if ($last -like '__SYSUP_RC=*' -or -not $alive) { return @{ State = 'fertig'; Begin = $f.CreationTime; End = $f.LastWriteTime } }
+    @{ State = 'läuft'; Begin = $f.CreationTime; Last = $last }
+}
+
+# devadm (choco) erst nach winget: parallele MSI-Installer scheitern mit 1618
+$deferred = if ('devadm' -in $local -and 'winget' -in $local) { 'devadm' } else { $null }
 
 try {
     # Neustart-Wächter: bricht angekündigte Shutdowns während des Laufs ab
-    Start-Job -Name 'sysup-guard' { while ($true) { shutdown.exe /a 2>$null | Out-Null; Start-Sleep 3 } } | Out-Null
+    if ($isAdmin) { Start-Job -Name 'sysup-guard' { while ($true) { shutdown.exe /a 2>$null | Out-Null; Start-Sleep 3 } } | Out-Null }
 
-    foreach ($j in $jobs) { if ($j -ne $deferred) { Start-SysupJob $j } }
+    if ($remote) {
+        $a = @('-NoProfile', '-File', "`"$PSCommandPath`"", '-Worker', '-Stamp', $Stamp, '-ParentPid', $PID, '-Only', ($remote -join ','))
+        if ($Attended) { $a += '-Attended' }
+        try { $helper = Start-Process (Get-Process -Id $PID).Path -Verb RunAs -WindowStyle Hidden -ArgumentList $a -PassThru -EA Stop }
+        catch { $skipNotes += "  ✗ Admin-Teil nicht gestartet ($($_.Exception.Message)) – ausgelassen: $($remote -join ', ')" }
+    }
+    foreach ($j in $local) { if ($j -ne $deferred) { Start-SysupJob $j } }
 
     # Fortschritt: ein Balken je Job mit dessen letzter Logzeile
-    while ($deferred -or ($running.Values.Job | Where-Object State -eq 'Running')) {
-        if ($deferred -and $running.winget.Job.State -ne 'Running') { Start-SysupJob $deferred; $deferred = $null }
-        $secs = [int]((Get-Date) - $start).TotalSeconds
+    while ($true) {
+        $states = @{}; foreach ($j in $jobs) { $states[$j] = Get-SysupState $j }
+        if ($deferred -and $states.winget.State -eq 'fertig') { Start-SysupJob $deferred; $deferred = $null; continue }
+        if (-not ($states.Values | Where-Object { $_.State -ne 'fertig' })) { break }
+        if ($Worker) {
+            # Helfer: keine Anzeige; aufhören, wenn das Hauptfenster abbricht oder verschwindet
+            if ((Test-Path $stopFile) -or ($ParentPid -and -not (Get-Process -Id $ParentPid -EA SilentlyContinue))) { break }
+            Start-Sleep 1
+            continue
+        }
         for ($i = 0; $i -lt $jobs.Count; $i++) {
-            $j = $jobs[$i]
-            if (-not $running.ContainsKey($j)) { $st = 'wartet auf winget'; $last = '' }
-            else {
-                $st = if ($running[$j].Job.State -eq 'Running') { "läuft ($secs s)" } else { 'fertig' }
-                $last = if (Test-Path $running[$j].Log) { "$(Get-Content $running[$j].Log -Tail 1 -EA SilentlyContinue)".Trim() } else { 'startet …' }
+            $j = $jobs[$i]; $s = $states[$j]
+            $txt = switch ($s.State) {
+                'wartet' { if ($j -eq 'devadm' -and 'winget' -in $jobs) { 'wartet auf winget' } else { 'startet …' } }
+                'fertig' { if ($s.Begin) { "fertig ($(Format-Dauer ($s.End - $s.Begin)))" } else { 'nicht gelaufen' } }
+                default {
+                    # Laufzeit je Job, nicht seit sysup-Start
+                    $el = (Get-Date) - $s.Begin
+                    # Prognose: Median der letzten Läufe minus bisherige Laufzeit (grobe Schätzung)
+                    $rest = if ($usual[$j]) {
+                        $r = $usual[$j] - $el.TotalSeconds
+                        if ($r -ge 1) { ", noch ca. $(Format-Dauer ([timespan]::FromSeconds($r)))" } else { ', länger als üblich' }
+                    }
+                    $st = "läuft ($(Format-Dauer $el)$rest)"
+                    # die kompakte Fortschrittsanzeige von pwsh 7 zeigt nur Activity + Status -> letzte Logzeile anhängen
+                    if ($s.Last) { "$st – $($s.Last -replace '^[…\s]+','')" } else { $st }
+                }
             }
-            # die kompakte Fortschrittsanzeige von pwsh 7 zeigt nur Activity + Status -> letzte Logzeile anhängen
-            $txt = if ($last -and $running[$j].Job.State -eq 'Running') { "$st – $($last -replace '^[…\s]+','')" } else { $st }
-            Write-Progress -Id ($i + 1) -Activity $j.PadRight(8) -Status $txt.Substring(0, [Math]::Min(80, $txt.Length))
+            Write-Progress -Id ($i + 1) -Activity $j.PadRight(8) -Status $txt.Substring(0, [Math]::Min(110, $txt.Length))
         }
         Start-Sleep 2
     }
 } finally {
-    # auch bei Ctrl+C: Wächter und laufende Jobs nicht als Leichen zurücklassen
-    for ($i = 0; $i -lt $jobs.Count; $i++) { Write-Progress -Id ($i + 1) -Activity $jobs[$i] -Completed }
+    # auch bei Ctrl+C: Wächter, laufende Jobs und den Helfer nicht als Leichen zurücklassen
+    if (-not $Worker) { for ($i = 0; $i -lt $jobs.Count; $i++) { Write-Progress -Id ($i + 1) -Activity $jobs[$i] -Completed } }
+    if (Test-WorkerAlive) { New-Item -ItemType File -Force $stopFile | Out-Null }
     Get-Job -Name 'sysup-*' | Where-Object State -eq 'Running' | Stop-Job
-    Get-Job -Name 'sysup-guard' | Remove-Job -Force
+    Get-Job -Name 'sysup-guard' -EA SilentlyContinue | Remove-Job -Force
 }
+if ($Worker) {
+    Get-Job -Name 'sysup-*' | Remove-Job -Force
+    $gone = @(Remove-NewDesktopLinks)
+    if ($gone) { $gone | Set-Content $deskFile -Encoding utf8 }
+    exit 0
+}
+# der Helfer räumt den Desktop noch auf (der öffentliche braucht Admin-Rechte)
+if ($helper) { try { [void]$helper.WaitForExit(15000) } catch {} }
 
 # --- Zusammenfassung ------------------------------------------------------------
 $summary = New-Object System.Collections.Generic.List[string]
 $skipNotes | ForEach-Object { $summary.Add($_) }
 foreach ($j in $jobs) {
     $summary.Add("--- $j ---")
-    $log = $running[$j].Log
+    $log = $logOf[$j]
+    $s = Get-SysupState $j
     $content = if (Test-Path $log) { Get-Content $log } else { @() }
     if ($j -eq 'winget' -and (Test-Path $snapB) -and (Test-Path $snapA)) {
         $b = @{}; Import-Clixml $snapB | ForEach-Object { $b[$_.Id] = $_ }
@@ -460,13 +575,22 @@ foreach ($j in $jobs) {
         $content | Where-Object { $_ -match '^  ' } | ForEach-Object { $summary.Add($_) }
     }
     if (-not ($content -match '^__SYSUP_RC=')) { $summary.Add('  ✗ nicht regulär beendet') }
+    elseif (($content -match '^__SYSUP_RC=0') -and $s.Begin) {
+        # nur reguläre Läufe zählen für die Prognose
+        $hist += [pscustomobject]@{ Job = $j; Secs = [int]($s.End - $s.Begin).TotalSeconds; Stamp = $stamp }
+    }
     $summary.Add("  volles Log: $log")
     $summary.Add('')
 }
 $reboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
           (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+$gone = @(if (Test-Path $deskFile) { Get-Content $deskFile }) + @(Remove-NewDesktopLinks)
+if ($gone) { $summary.Add("⊘ Neue Desktop-Verknüpfungen entfernt: $(($gone | Sort-Object -Unique) -join ', ')") }
 if ($reboot) { $summary.Add('⟳ Neustart ausstehend – bald bewusst neu starten und Windows im Bootmenü wählen (sysup startet nie selbst neu)') }
-$summary.Add("✓ Done in $([int]((Get-Date)-$start).TotalSeconds)s")
+$summary.Add("✓ Done in $(Format-Dauer ((Get-Date) - $start))")
+
+$hist | Group-Object Job | ForEach-Object { $_.Group | Select-Object -Last 10 } |
+    ForEach-Object { "$($_.Job);$($_.Secs);$($_.Stamp)" } | Set-Content $histFile -Encoding utf8
 
 $sumFile = Join-Path $logDir "summary-$stamp.txt"
 $summary | Set-Content $sumFile -Encoding utf8
