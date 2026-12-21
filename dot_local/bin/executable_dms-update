@@ -9,6 +9,13 @@
 # `dms update` taugt dafür nicht: es erkennt die manuelle Installation nicht.
 # Ist die neueste Version schon installiert, passiert nichts.
 #
+# Seit Dux Shell 2.2 zeichnet die Oberfläche nicht mehr Quickshell, sondern die
+# eigene Laufzeit libdux-qt-runtime (duxlabs-dev/dux-qt-runtime). Die gibt es
+# nur als Release für eine bestimmte Qt-Version; das Skript hält sie unter
+# /usr/local/lib64 aktuell und holt sie neu, wenn sie nach einem Qt-Update
+# nicht mehr lädt. Ein neues dms wird nur eingesetzt, wenn seine Oberfläche
+# mit der installierten Laufzeit startet (`dms qs --version`).
+#
 #   dms-update           # neueste Version installieren (falls neuer)
 #   dms-update --force   # neu installieren, auch wenn schon aktuell
 #   dms-update --fonts   # nur Google Sans Flex aus der Shell übernehmen
@@ -23,13 +30,13 @@
 set -euo pipefail
 
 
-FORCE=0; ONLY_FONTS=0; RESTART=1; SHELL_UPDATED=""; SHELL_BIN=/usr/local/bin/dms
+FORCE=0; ONLY_FONTS=0; RESTART=1; SHELL_UPDATED=""; RUNTIME_UPDATED=""; SHELL_BIN=/usr/local/bin/dms
 for arg in "$@"; do
   case "$arg" in
     --force)      FORCE=1 ;;
     --fonts)      ONLY_FONTS=1 ;;
     --no-restart) RESTART=0 ;;
-    -h|--help) sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf '\033[1;31mEE\033[0m Unbekannte Option: %s\n' "$arg" >&2; exit 2 ;;
   esac
 done
@@ -37,7 +44,7 @@ done
 info() { printf '\033[1;34m::\033[0m %s\n' "$*"; }
 err()  { printf '\033[1;31mEE\033[0m %s\n' "$*" >&2; }
 
-for t in curl gunzip sha256sum; do
+for t in curl gunzip sha256sum tar zstd; do
   command -v "$t" >/dev/null || { err "Benötigtes Tool fehlt: $t"; exit 1; }
 done
 
@@ -83,10 +90,82 @@ update() {
   fi
   gunzip "$tmp/$asset"; bin="$tmp/${asset%.gz}"; chmod 755 "$bin"
   "$bin" version >/dev/null 2>&1 || { err "$name: neues Programm startet nicht – nichts ersetzt."; rm -rf "$tmp"; return 1; }
+  # `version` klappt auch ohne Laufzeit – die Oberfläche aber nicht (so stand
+  # nach dem Update auf 2.2.0 der Desktop ohne Leiste da).
+  if [ "$name" = "Dux Shell" ] && ! "$bin" qs --version >/dev/null 2>&1; then
+    err "$name ${tag}: Oberfläche startet nicht mit der installierten Laufzeit – nichts ersetzt."
+    "$bin" qs --version 2>&1 | sed 's/^/     /' >&2 || true
+    rm -rf "$tmp"; return 1
+  fi
   sudo -n install -m755 "$bin" "$dest"
   rm -rf "$tmp"
   info "Installiert: $name ${tag}"
   [ "$name" = "Dux Shell" ] && SHELL_UPDATED=$tag
+  return 0
+}
+
+# Laufzeit der Oberfläche (libdux-qt-runtime) installieren oder aktualisieren.
+# Nur bei manueller Installation von dms; als Paket bringt dms sie selbst mit.
+# Neu geholt wird, wenn es ein neueres Release gibt oder die installierte nicht
+# mehr lädt (fehlt, oder Qt wurde aktualisiert).
+update_runtime() {
+  local repo=duxlabs-dev/dux-qt-runtime libdir=/usr/local/lib64 share=/usr/local/share/dux-qt-runtime
+  local url tag ver cur qt arch asset tmp want have lib old
+  [ -x "$SHELL_BIN" ] || return 0
+  url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest")
+  tag=${url##*/}
+  case "$tag" in v[0-9]*) ;; *) err "Laufzeit: neueste Version nicht ermittelbar (${url})"; return 1 ;; esac
+  ver=${tag#v}
+  cur=$(readlink "$libdir/libdux-qt-runtime.so.0" 2>/dev/null || true)
+  cur=${cur#libdux-qt-runtime.so.}
+  if [ "$cur" = "$ver" ] && [ -d "$share/qml" ] && [ "$FORCE" -eq 0 ] && "$SHELL_BIN" qs --version >/dev/null 2>&1; then
+    info "Laufzeit ${tag} ist aktuell."
+    return 0
+  fi
+  # Das Release nennt die Qt-Version, gegen die es gebaut ist (private Qt-ABI).
+  qt=$(ls /usr/lib64/libQt6Core.so.6.*.* 2>/dev/null | sed 's/.*\.so\.//' | sort -V | tail -1)
+  [ -n "$qt" ] || { err "Laufzeit: installierte Qt-Version nicht gefunden (/usr/lib64/libQt6Core.so.6.x.y)"; return 1; }
+  arch=$(uname -m)
+  asset="dux-qt-runtime-${ver}-qt${qt}-${arch}.tar.zst"
+  info "Aktualisiere Laufzeit ${cur:-–} → ${ver} (Qt ${qt}) ..."
+  tmp=$(mktemp -d)
+  if ! curl -fsSL -o "$tmp/$asset" "https://github.com/${repo}/releases/download/${tag}/$asset" \
+     || ! curl -fsSL -o "$tmp/$asset.sha256" "https://github.com/${repo}/releases/download/${tag}/$asset.sha256"; then
+    err "Laufzeit: kein Release ${tag} für Qt ${qt} (${asset}) – nichts ersetzt."
+    rm -rf "$tmp"; return 1
+  fi
+  want=$(awk '{print $1; exit}' "$tmp/$asset.sha256")
+  have=$(sha256sum "$tmp/$asset" | awk '{print $1}')
+  if [ -z "$want" ] || [ "$want" != "$have" ]; then
+    err "Laufzeit: Prüfsumme stimmt nicht (erwartet ${want:-?}, erhalten ${have}) – nichts ersetzt."
+    rm -rf "$tmp"; return 1
+  fi
+  mkdir "$tmp/x"
+  tar --zstd -xf "$tmp/$asset" -C "$tmp/x" --no-same-owner
+  lib="$tmp/x/usr/lib/libdux-qt-runtime.so.${ver}"
+  if [ ! -f "$lib" ] || [ ! -d "$tmp/x/usr/share/dux-qt-runtime/qml" ]; then
+    err "Laufzeit: Archiv ist anders aufgebaut als erwartet – nichts ersetzt."
+    rm -rf "$tmp"; return 1
+  fi
+  ln -s "libdux-qt-runtime.so.${ver}" "$tmp/x/usr/lib/libdux-qt-runtime.so.0" 2>/dev/null || true
+  if ! LD_LIBRARY_PATH="$tmp/x/usr/lib" "$SHELL_BIN" qs --version >/dev/null 2>&1; then
+    err "Laufzeit ${tag}: lädt nicht mit dem installierten dms – nichts ersetzt."
+    LD_LIBRARY_PATH="$tmp/x/usr/lib" "$SHELL_BIN" qs --version 2>&1 | sed 's/^/     /' >&2 || true
+    rm -rf "$tmp"; return 1
+  fi
+  sudo -n install -d "$libdir" "$share"
+  sudo -n install -m755 "$lib" "$libdir/"
+  sudo -n ln -sfn "libdux-qt-runtime.so.${ver}" "$libdir/libdux-qt-runtime.so.0"
+  # Typ-Infos für qmllint/qmlls; die Laufzeit sucht sie unter ../share neben dms.
+  sudo -n rm -rf "$share/qml"
+  sudo -n cp -r "$tmp/x/usr/share/dux-qt-runtime/qml" "$share/qml"
+  for old in "$libdir"/libdux-qt-runtime.so.0.*; do
+    [ "$old" = "$libdir/libdux-qt-runtime.so.${ver}" ] || sudo -n rm -f "$old"
+  done
+  sudo -n ldconfig 2>/dev/null || true
+  rm -rf "$tmp"
+  info "Installiert: Laufzeit ${tag}"
+  [ "$cur" != "$ver" ] && RUNTIME_UPDATED=$tag
   return 0
 }
 
@@ -163,8 +242,13 @@ sync_fonts() {
 if [ "$ONLY_FONTS" -eq 1 ]; then sync_fonts; exit 0; fi
 
 rc=0
+# Die Laufzeit zuerst: das neue dms wird gegen sie geprüft.
+update_runtime || rc=1
 update "Dux Shell"   duxlabs-dev/dux-shell   dms-cli-amd64.gz            "$SHELL_BIN"               || rc=1
 update "dms-greeter" duxlabs-dev/dux-greeter dms-greeter-linux-amd64.gz  /usr/local/bin/dms-greeter || rc=1
-if [ -n "$SHELL_UPDATED" ]; then restart_shell "$SHELL_UPDATED" || rc=1; fi
+# Auch eine neue Laufzeit wirkt erst nach einem Neustart der Shell.
+if [ -n "$SHELL_UPDATED" ] || [ -n "$RUNTIME_UPDATED" ]; then
+  restart_shell "${SHELL_UPDATED:-$("$SHELL_BIN" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*' | head -1)}" || rc=1
+fi
 sync_fonts || rc=1
 exit $rc
