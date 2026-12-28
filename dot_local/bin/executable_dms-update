@@ -13,7 +13,8 @@
 # eigene Laufzeit libdux-qt-runtime (duxlabs-dev/dux-qt-runtime). Die gibt es
 # nur als Release für eine bestimmte Qt-Version; das Skript hält sie unter
 # /usr/local/lib64 aktuell und holt sie neu, wenn sie nach einem Qt-Update
-# nicht mehr lädt. Ein neues dms wird nur eingesetzt, wenn seine Oberfläche
+# nicht mehr lädt. Kommt sie stattdessen als Paket dux-qt-runtime (COPR), bleibt
+# sie dnf überlassen. Ein neues dms wird nur eingesetzt, wenn seine Oberfläche
 # mit der installierten Laufzeit startet (`dms qs --version`).
 #
 #   dms-update           # neueste Version installieren (falls neuer)
@@ -112,6 +113,21 @@ update_runtime() {
   local repo=duxlabs-dev/dux-qt-runtime libdir=/usr/local/lib64 share=/usr/local/share/dux-qt-runtime
   local url tag ver cur qt arch asset tmp want have lib old
   [ -x "$SHELL_BIN" ] || return 0
+  # Kommt die Laufzeit als Paket (COPR duxlabs/dux-repo, /usr/lib64) und liegt
+  # keine eigene unter /usr/local, hält dnf sie aktuell und passend zu Qt. Dann
+  # hier nichts holen: das Release gibt es nur für eine einzige Qt-Version, der
+  # Download scheiterte sonst bei jedem Lauf mit 404.
+  local pkg
+  if [ ! -e "$libdir/libdux-qt-runtime.so.0" ] && [ "$FORCE" -eq 0 ] \
+     && pkg=$(rpm -q dux-qt-runtime 2>/dev/null); then
+    if "$SHELL_BIN" qs --version >/dev/null 2>&1; then
+      info "Laufzeit kommt aus dem Paket $pkg – Update über dnf, hier übersprungen."
+      return 0
+    fi
+    err "Laufzeit aus dem Paket $pkg lädt gerade nicht mit dem installierten dms – läuft dnf noch? Sonst das Paket über dnf aktualisieren."
+    "$SHELL_BIN" qs --version 2>&1 | sed 's/^/     /' >&2 || true
+    return 1
+  fi
   url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest")
   tag=${url##*/}
   case "$tag" in v[0-9]*) ;; *) err "Laufzeit: neueste Version nicht ermittelbar (${url})"; return 1 ;; esac
