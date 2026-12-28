@@ -62,8 +62,12 @@ _sysup_start() {
   else
     "$@" &>>$log &
   fi
-  jobpid[$name]=$!
-  names+=($name); logs+=($log); pids+=($!)
+  # Über eine Variable: "jobpid[$name]=$!" speichert in zsh 5.9 wörtlich "$!"
+  # (kein Ersetzen hinter einer Element-Zuweisung) - dann wartet kein Job auf
+  # einen anderen (2026-12-28: vbox prüfte vor dem VirtualBox-Update von dnf).
+  local pid=$!
+  jobpid[$name]=$pid
+  names+=($name); logs+=($log); pids+=($pid)
 }
 # Desktop-Benachrichtigung am Ende ($1 = Zusammenfassung, $2 = Dauer). Als
 # Fehler zählen "✗" (sysup-Reports), "!! " (ai-update) und das rote "EE" der
@@ -303,20 +307,53 @@ _sysup_vbox() {
 # dnf läuft als eigener System-Dienst (sysup-$1), nicht in der Sitzung: Ein
 # Scriptlet, das den User-Manager neu startet (2026-12-22: systemd-Update ->
 # Reexec -> niri.service neu), beendet sonst niri samt Terminal, sysup und dnf
-# mitten in der Transaktion. Der Dienst hängt seine Ausgabe an das Log $2 an,
-# --wait liefert seinen Exit-Code. Stirbt sysup, läuft dnf zu Ende:
-# systemctl status sysup-dnf, journalctl -u sysup-dnf.
+# mitten in der Transaktion. Der Dienst hängt seine Ausgabe an das Log $2 an.
+# Stirbt sysup, läuft dnf zu Ende: systemctl status sysup-dnf,
+# journalctl -u sysup-dnf.
+# Das Ende meldet der Dienst selbst über die Datei /run/sysup-$1.rc (sein
+# Exit-Code), nicht systemd-run --wait: das kehrte am 2026-12-28 nach einer
+# grossen Transaktion (Kernel, Scriptlets mit daemon-reload und Reexec der
+# User-Manager) nicht zurück, obwohl der Dienst längst fertig war - sysup hing,
+# bis das Terminal geschlossen wurde. Die Ursache ist offen (ein daemon-reload
+# allein stellt es nicht nach); systemd-run kehrt hier deshalb gleich nach dem
+# Start zurück. Fehlt die Datei und systemd meldet den Dienst 10 s lang als
+# inactive/failed, gilt er als abgestürzt (125); ist systemd nur gerade nicht
+# erreichbar, wird weiter gewartet. Am Ende wartet die Funktion noch, bis der
+# Dienst ganz gestoppt ist (ExecStopPost, z.B. Swap-Puffer abräumen).
 # Weitere Eigenschaften (-p ...) stehen vor dem "--" in den Argumenten.
 _sysup_detached() {
-  local unit=sysup-$1 log=$2
+  local unit=sysup-$1 log=$2 rcfile=/run/sysup-$1.rc
+  local -a props
+  local state
+  local -i gone=0 rc
   shift 2
+  while (( $# )) && [[ $1 != -- ]]; do props+=("$1"); shift; done
+  shift
   if systemctl is-active -q $unit; then
     print "✗ $unit läuft schon (systemctl status $unit)"
     return 1
   fi
-  command sudo systemd-run --unit=$unit --wait --quiet --collect \
+  command sudo rm -f $rcfile
+  command sudo systemd-run --unit=$unit --quiet --collect --description="sysup: $*" \
     -p StandardOutput=append:$log -p StandardError=append:$log \
-    -E LANG=${LANG:-C.UTF-8} "$@"
+    -E LANG=${LANG:-C.UTF-8} $props \
+    -- /bin/sh -c '"$@"; rc=$?; echo $rc >"$0"; exit $rc' $rcfile "$@" || return
+  until [[ -s $rcfile ]]; do
+    sleep 1
+    state=$(systemctl is-active $unit 2>/dev/null)
+    if [[ $state != (inactive|failed) ]]; then
+      gone=0   # aktiv, im Stoppen oder systemd gerade nicht erreichbar
+    elif (( ++gone >= 10 )) && [[ ! -s $rcfile ]]; then
+      print "✗ $unit endete ohne Exit-Code (journalctl -u $unit)"
+      return 125
+    fi
+  done
+  # Fehlt die Datei doch (ein zweiter Aufruf hat sie schon abgeräumt), ist das
+  # kein Erfolg.
+  rc=$(<$rcfile) 2>/dev/null || rc=125
+  while [[ $(systemctl is-active $unit 2>/dev/null) == (active|deactivating) ]]; do sleep 1; done
+  command sudo rm -f $rcfile
+  return $rc
 }
 
 # Wie _sysup_detached, zeigt die Ausgabe aber live im Terminal (für sysup -r).
@@ -427,11 +464,15 @@ sysup() {
   # uosc (Bedienleiste für mpv); dazu ordner-symbole (Akzent-Symboltheme nach
   # Papirus-Updates neu verknüpfen, neue Repos bekommen ihr Symbol) und
   # startbild (Plymouth folgt Hintergrund + Akzentfarbe, baut nur bei Änderung).
-  _sysup_start rice zsh -fc '$HOME/.local/bin/dms-update; r1=$?
+  # Wartet auf dnf: tauscht das gerade Qt oder dux-qt-runtime, lädt die
+  # Oberfläche kurz nicht und dms-update meldete einen Fehler, der keiner ist.
+  _sysup_start rice zsh -fc 'print "wartet auf dnf ..."
+    while kill -0 $1 2>/dev/null; do sleep 2; done
+    $HOME/.local/bin/dms-update; r1=$?
     $HOME/.local/bin/uosc-update; r2=$?
     $HOME/.local/bin/ordner-symbole; r3=$?
     $HOME/.local/bin/startbild; r4=$?
-    exit $(( r1 || r2 || r3 || r4 ))'
+    exit $(( r1 || r2 || r3 || r4 ))' _ ${jobpid[dnf]}
   # "plugins": Erweiterungen von VS Code und die Neovim-Plugins (plugins-update).
   # Die globalen npm-Pakete macht hier der Job npm (mit sudo). Wartet auf
   # dotfiles, weil die lazy-lock.json von dort kommt.
@@ -451,7 +492,9 @@ sysup() {
     (( all_done )) && break
     (( drawn )) && printf "\033[${lines}A"
     local elapsed=$((SECONDS - start))
-    local maxw=$(( COLUMNS - 16 ))
+    # Mindestbreite: ohne Terminal ist COLUMNS winzig, und ein negatives
+    # ${…:0:$maxw} bricht die Funktion ab, während die Jobs weiterlaufen.
+    local maxw=$(( ${COLUMNS:-80} - 16 )); (( maxw < 20 )) && maxw=20
     local s=${spin:$((i%${#spin})):1}
     printf "\033[K\n"
     printf "\033[K  \033[1;33m%s\033[0m  \033[1msysup\033[0m  \033[2m%dm%02ds\033[0m\n" \
